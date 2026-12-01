@@ -18,6 +18,16 @@ import (
 func TestRecipeResourceProtocolLifecycle(t *testing.T) {
 	var mu sync.Mutex
 	created, archived, createCalls, getCalls, archiveCalls := false, false, 0, 0, 0
+	// readOnly makes the token endpoint refuse recipe.write, as Cognito does
+	// for a client granted only recipe.read: plan and import must still work.
+	readOnly := false
+	setReadOnly := func(value bool) func() {
+		return func() {
+			mu.Lock()
+			defer mu.Unlock()
+			readOnly = value
+		}
+	}
 	var scopes []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -27,10 +37,28 @@ func TestRecipeResourceProtocolLifecycle(t *testing.T) {
 				t.Error(err)
 			}
 			scopes = append(scopes, r.Form.Get("scope"))
-			writeJSON(w, http.StatusOK, map[string]any{"access_token": "test-token", "expires_in": 3600})
+			switch r.Form.Get("scope") {
+			case "clients/packaging/recipe.read":
+				writeJSON(w, http.StatusOK, map[string]any{"access_token": "read-token", "expires_in": 3600})
+			case "clients/packaging/recipe.read clients/packaging/recipe.write":
+				if readOnly {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_scope"})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"access_token": "test-token", "expires_in": 3600})
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_scope"})
+			}
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer test-token" {
+		switch r.Header.Get("Authorization") {
+		case "Bearer test-token":
+		case "Bearer read-token":
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		default:
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -95,17 +123,23 @@ func TestRecipeResourceProtocolLifecycle(t *testing.T) {
 				return fmt.Errorf("lifecycle calls: create=%d get=%d archive=%d archived=%t", createCalls, getCalls, archiveCalls, archived)
 			}
 			for _, scope := range scopes {
-				if scope != "clients/packaging/recipe.read clients/packaging/recipe.write" {
+				if scope != "clients/packaging/recipe.read" && scope != "clients/packaging/recipe.read clients/packaging/recipe.write" {
 					return fmt.Errorf("unexpected token scope %q", scope)
 				}
 			}
 			return nil
 		},
-		Steps: []testresource.TestStep{{Config: config, Check: testresource.ComposeTestCheckFunc(
-			testresource.TestCheckResourceAttr("vew_recipe.test", "id", "recipe"),
-			testresource.TestCheckResourceAttr("vew_recipe.test", "status", "CREATED"),
-			testresource.TestCheckResourceAttr("vew_recipe.test", "created_by", "fixture"),
-		)}},
+		Steps: []testresource.TestStep{
+			{Config: config, Check: testresource.ComposeTestCheckFunc(
+				testresource.TestCheckResourceAttr("vew_recipe.test", "id", "recipe"),
+				testresource.TestCheckResourceAttr("vew_recipe.test", "status", "CREATED"),
+				testresource.TestCheckResourceAttr("vew_recipe.test", "created_by", "fixture"),
+			)},
+			{PreConfig: setReadOnly(true), Config: config, PlanOnly: true},
+			{ResourceName: "vew_recipe.test", ImportState: true, ImportStateId: "project/recipe", ImportStateVerify: true},
+			// Writable again, so the test's destroy can archive the recipe.
+			{PreConfig: setReadOnly(false), Config: config, PlanOnly: true},
+		},
 	})
 }
 

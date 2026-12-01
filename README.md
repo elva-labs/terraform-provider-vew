@@ -53,6 +53,13 @@ remain empty for resources that do not use the Projects API, as in
 provider "vew" {}
 ```
 
+Each token request follows the operation. Reads (refresh, plan, import, and
+data sources) request only the matching `.read` scopes; creates, updates, and
+deletes request the read and write scopes they need. A client granted only
+read scopes can therefore run `terraform plan` and `terraform import`, for
+example to plan unmerged changes, but cannot apply. Tokens are fetched per
+scope set on first use and cached until they expire.
+
 ## Build and test
 
 The repository includes a Makefile using `go` from `PATH` by default.
@@ -405,8 +412,7 @@ The recipe ID and project are direct references to the parent recipe. The
 derives order from list position and looks up omitted names through the
 component read API before writes. Existing configurations can still supply
 names and positive unique order values. The OAuth client therefore also needs
-`clients/packaging/component.read` and `.write` granted because the component
-transport requests both scopes. The provider does not release
+`clients/packaging/component.read` granted. The provider does not release
 component versions for you. VEW accepts selected component
 versions in `VALIDATED` or `RELEASED` state; releasing a recipe and any
 required component versions remains a separate VEW action.
