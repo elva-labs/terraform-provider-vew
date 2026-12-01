@@ -47,6 +47,12 @@ Existing projects require an active client assignment; a separately configured
 platform recovery client can use `client_assignment.bootstrap` for an orphaned
 project. See the [project access guide](guides/project-access.md).
 
+Each token request follows the operation. Reads (refresh, plan, import, and
+data sources) request only the matching `.read` scopes; creates, updates, and
+deletes request the scopes they need. A client granted only read scopes can
+therefore run `terraform plan` and `terraform import` against existing
+configurations, for example for plans of unmerged changes, but cannot apply.
+
 ## Example Usage
 
 ```terraform
