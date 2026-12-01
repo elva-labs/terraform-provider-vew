@@ -149,6 +149,39 @@ func TestComponentVersionImportAdoptionProtocolDoesNotPut(t *testing.T) {
 	})
 }
 
+// TestComponentVersionImportAndPlanWithReadOnlyClient would fail if version
+// reads requested component.write, which a client granted only component.read
+// cannot get: plan, import, the state-only adoption, and refresh all read.
+func TestComponentVersionImportAndPlanWithReadOnlyClient(t *testing.T) {
+	fake := testhelpers.NewVEWServer(t)
+	fake.SetReadOnlyClient(true)
+	remote := vewcomponents.ComponentVersion{ID: "version", ComponentID: "cmp-123", Description: "created by provider test", Name: "1.0.0", SoftwareVendor: "VEW", SoftwareVersion: "1.0", Definition: json.RawMessage(`{"phases":[]}`), Dependencies: []vewcomponents.Dependency{}, Status: "VALIDATED"}
+	fake.QueueVersionReads("project-example", "cmp-123", "version", testhelpers.VersionResponse{Version: remote})
+	remote.Status = "RETIRED"
+	fake.QueueVersionActionReads("DELETE", "project-example", "cmp-123", "version", testhelpers.VersionResponse{Version: remote})
+	config := fake.ProviderConfig() + componentVersionResourceConfig()
+	testresource.Test(t, testresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"vew": providerserver.NewProtocol6WithError(&fastVersionProvider{Provider: rootprovider.New("test")()})},
+		CheckDestroy: func(*terraform.State) error {
+			for _, request := range fake.VersionRequests() {
+				if request.Method == "POST" || request.Method == "PUT" {
+					return fmt.Errorf("read-only steps issued %s", request.Method)
+				}
+			}
+			return nil
+		},
+		Steps: []testresource.TestStep{
+			{Config: config, PlanOnly: true, ExpectNonEmptyPlan: true},
+			{Config: config, ResourceName: "vew_component_version.test", ImportState: true, ImportStateId: "project-example/cmp-123/version", ImportStatePersist: true},
+			{Config: config, Check: testresource.TestCheckResourceAttr("vew_component_version.test", "release_type", "PATCH")},
+			{Config: config, PlanOnly: true, ExpectNonEmptyPlan: false},
+			// Writable again, so the test's destroy can retire the version.
+			{PreConfig: func() { fake.SetReadOnlyClient(false) }, Config: config, PlanOnly: true, ExpectNonEmptyPlan: false},
+		},
+	})
+}
+
 func TestComponentVersionResourceCreationPlan(t *testing.T) {
 	fake := testhelpers.NewVEWServer(t)
 	testresource.Test(t, testresource.TestCase{

@@ -10,6 +10,8 @@ import (
 
 	"github.com/elva-labs/terraform-provider-vew/internal/providerdata"
 	"github.com/elva-labs/terraform-provider-vew/internal/vew"
+	"github.com/elva-labs/terraform-provider-vew/internal/vew/mandatorycomponents"
+	"github.com/elva-labs/terraform-provider-vew/internal/vew/products"
 	"github.com/hashicorp/terraform-plugin-framework/action"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -437,7 +439,7 @@ func TestProviderReleaseActionsUseOnlyReleaseScopes(t *testing.T) {
 }
 
 func TestProviderPipelineUsesOnlyPipelineScopes(t *testing.T) {
-	var requestedScope string
+	var requestedScopes []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/oauth/token":
@@ -445,9 +447,14 @@ func TestProviderPipelineUsesOnlyPipelineScopes(t *testing.T) {
 				t.Errorf("parse token form: %v", err)
 				return
 			}
-			requestedScope = request.Form.Get("scope")
+			requestedScopes = append(requestedScopes, request.Form.Get("scope"))
 			_, _ = fmt.Fprint(w, `{"access_token":"test-token","expires_in":3600}`)
 		case "/api/projects/project-1/pipelines/pipe-1":
+			if request.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = fmt.Fprint(w, `{"pipelineId":"pipe-1"}`)
+				return
+			}
 			_, _ = fmt.Fprint(w, `{"pipeline":{"projectId":"project-1","pipelineId":"pipe-1","pipelineName":"test","pipelineDescription":"test","recipeId":"reci-1","recipeName":"recipe","recipeVersionId":"vers-1","recipeVersionName":"1.0.0","buildInstanceTypes":["m8i.2xlarge"],"pipelineSchedule":"0 0 * * ? *","status":"CREATED","createDate":"2026-01-01","createdBy":"test","lastUpdateDate":"2026-01-01","lastUpdatedBy":"test"}}`)
 		default:
 			http.NotFound(w, request)
@@ -476,8 +483,105 @@ func TestProviderPipelineUsesOnlyPipelineScopes(t *testing.T) {
 	if _, err := data.Pipelines.GetPipeline(context.Background(), "project-1", "pipe-1"); err != nil {
 		t.Fatalf("read pipeline: %v", err)
 	}
-	if want := "clients/packaging/pipeline.read clients/packaging/pipeline.write"; requestedScope != want {
-		t.Fatalf("pipeline OAuth scope = %q, want %q", requestedScope, want)
+	if _, err := data.Pipelines.RetirePipeline(context.Background(), "project-1", "pipe-1"); err != nil {
+		t.Fatalf("retire pipeline: %v", err)
+	}
+	// The read asks only for pipeline.read, so a read-only client can plan; the
+	// retire asks for read and write, as the combined transport always has.
+	want := []string{"clients/packaging/pipeline.read", "clients/packaging/pipeline.read clients/packaging/pipeline.write"}
+	if strings.Join(requestedScopes, ",") != strings.Join(want, ",") {
+		t.Fatalf("pipeline OAuth scopes = %q, want %q", requestedScopes, want)
+	}
+}
+
+// TestProviderResourceReadsUseOnlyReadScopes covers every resource client in
+// providerdata.Data that resources use for Read and import: each GET must ask
+// for read scopes only, so plans and imports work with a read-only client.
+func TestProviderResourceReadsUseOnlyReadScopes(t *testing.T) {
+	var requestedScopes, apiRequests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/oauth/token" {
+			if err := request.ParseForm(); err != nil {
+				t.Errorf("parse token form: %v", err)
+				return
+			}
+			scope := request.Form.Get("scope")
+			requestedScopes = append(requestedScopes, scope)
+			for _, granted := range strings.Fields(scope) {
+				if !strings.HasSuffix(granted, ".read") {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprint(w, `{"error":"invalid_scope"}`)
+					return
+				}
+			}
+			_, _ = fmt.Fprint(w, `{"access_token":"read-token","expires_in":3600}`)
+			return
+		}
+		if request.Method != http.MethodGet {
+			t.Errorf("read issued %s %s", request.Method, request.URL.Path)
+		}
+		apiRequests = append(apiRequests, request.URL.Path)
+		// Any response will do: the test checks the scopes, not decoding.
+		http.NotFound(w, request)
+	}))
+	defer server.Close()
+
+	p := New("test")()
+	var schemaResponse provider.SchemaResponse
+	p.Schema(context.Background(), provider.SchemaRequest{}, &schemaResponse)
+	request := provider.ConfigureRequest{Config: tfsdk.Config{
+		Schema: schemaResponse.Schema,
+		Raw: tftypes.NewValue(schemaResponse.Schema.Type().TerraformType(context.Background()), map[string]tftypes.Value{
+			"api_url":                  tftypes.NewValue(tftypes.String, server.URL+"/api"),
+			"projects_api_url":         tftypes.NewValue(tftypes.String, server.URL+"/projects"),
+			"publishing_api_url":       tftypes.NewValue(tftypes.String, server.URL+"/publishing"),
+			"token_url":                tftypes.NewValue(tftypes.String, server.URL+"/oauth/token"),
+			"client_id":                tftypes.NewValue(tftypes.String, "configured-client"),
+			"client_secret":            tftypes.NewValue(tftypes.String, "test-secret"),
+			"project_client_bootstrap": tftypes.NewValue(tftypes.Bool, nil),
+		})}}
+	var response provider.ConfigureResponse
+	p.Configure(context.Background(), request, &response)
+	assertNoDiagnostics(t, response.Diagnostics)
+	data := response.ResourceData.(providerdata.Data)
+	ctx := context.Background()
+	// Every Get a resource's Read or ImportState calls, through the client the
+	// resource is configured with (not the data sources' narrow clients).
+	reads := map[string]func(){
+		"component":           func() { _, _ = data.Components.GetComponent(ctx, "p", "c") },
+		"component version":   func() { _, _ = data.ComponentVersions.GetComponentVersion(ctx, "p", "c", "v") },
+		"recipe":              func() { _, _ = data.Recipes.GetRecipe(ctx, "p", "r") },
+		"recipe version":      func() { _, _ = data.RecipeVersions.GetRecipeVersion(ctx, "p", "r", "v") },
+		"pipeline":            func() { _, _ = data.Pipelines.GetPipeline(ctx, "p", "x") },
+		"technology":          func() { _, _ = data.Technologies.GetTechnology(ctx, "p", "t") },
+		"project account":     func() { _, _ = data.ProjectAccounts.GetAccount(ctx, "p", "a") },
+		"project":             func() { _, _ = data.ProjectAccess.GetProject(ctx, "p") },
+		"user assignment":     func() { _, _ = data.ProjectAccess.GetUser(ctx, "p", "u") },
+		"group assignment":    func() { _, _ = data.ProjectAccess.GetGroup(ctx, "p", "g") },
+		"client assignment":   func() { _, _ = data.ProjectAccess.GetClient(ctx, "p", "c") },
+		"program management":  func() { _, _ = data.ProjectSettings.GetManagement(ctx, "p") },
+		"workbench lifecycle": func() { _, _ = data.ProjectSettings.GetWorkbenchLifecycle(ctx, "p") },
+		"base image":          func() { _, _ = data.BaseImages.GetBaseImage(ctx, "amd64", "stable") },
+		"mandatory components": func() {
+			_, _ = data.MandatoryComponents.GetList(ctx, mandatorycomponents.Key{Platform: "Linux", OSVersion: "Ubuntu 24", Architecture: "amd64"})
+		},
+		"product":    func() { _, _ = data.Products.GetProduct(ctx, "p", "x") },
+		"promotion":  func() { _, _ = data.Promotions.GetPromotion(ctx, "p", "x", "v", products.Stages[0]) },
+		"retirement": func() { _, _ = data.Retirements.GetRetirement(ctx, "p", "x", "v") },
+	}
+	for name, read := range reads {
+		before := len(apiRequests)
+		read()
+		if len(apiRequests) == before {
+			t.Errorf("%s read did not reach the API with a read-only client", name)
+		}
+	}
+	for _, scope := range requestedScopes {
+		for _, granted := range strings.Fields(scope) {
+			if !strings.HasSuffix(granted, ".read") {
+				t.Errorf("a read requested %q", scope)
+			}
+		}
 	}
 }
 

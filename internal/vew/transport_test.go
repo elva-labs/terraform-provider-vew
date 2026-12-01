@@ -46,7 +46,8 @@ func TestTransportScopesKeepComponentAndRecipeTokensSeparate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(requested) != 2 || requested[0] != oauthScope || requested[1] != "clients/packaging/recipe.read clients/packaging/recipe.write" {
+	// The component transport reads with component.read alone.
+	if len(requested) != 2 || requested[0] != componentReadScope || requested[1] != "clients/packaging/recipe.read clients/packaging/recipe.write" {
 		t.Fatalf("requested scopes = %q", requested)
 	}
 	if strings.Join(authorized, ",") != "Bearer token-1,Bearer token-2,Bearer token-1,Bearer token-2" {
@@ -60,6 +61,91 @@ func TestTransportScopesRejectInvalidInput(t *testing.T) {
 		if _, err := NewTransportWithScopes(config, scopes...); err == nil {
 			t.Fatalf("expected invalid scopes %q to fail", scopes)
 		}
+		if _, err := NewReadWriteTransport(config, scopes, []string{"write"}); err == nil {
+			t.Fatalf("expected invalid read scopes %q to fail", scopes)
+		}
+		if _, err := NewReadWriteTransport(config, []string{"read"}, scopes); err == nil {
+			t.Fatalf("expected invalid write scopes %q to fail", scopes)
+		}
+	}
+}
+
+// TestReadWriteTransportChoosesScopesByMethod would fail if reads asked for
+// the write scope: a client granted only read scopes could then not plan or
+// import. Writes keep asking for read and write together, as before.
+func TestReadWriteTransportChoosesScopesByMethod(t *testing.T) {
+	const read, readWrite = "clients/packaging/recipe.read", "clients/packaging/recipe.read clients/packaging/recipe.write"
+	var requested []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			if err := r.ParseForm(); err != nil {
+				t.Error(err)
+				return
+			}
+			requested = append(requested, r.Form.Get("scope"))
+			_, _ = io.WriteString(w, `{"access_token":"`+strings.ReplaceAll(r.Form.Get("scope"), " ", "+")+`","expires_in":3600}`)
+			return
+		}
+		want := "Bearer " + strings.ReplaceAll(readWrite, " ", "+")
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			want = "Bearer " + read
+		}
+		if got := r.Header.Get("Authorization"); got != want {
+			t.Errorf("%s authorization = %q, want %q", r.Method, got, want)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+	transport, err := NewReadWriteTransport(Config{APIURL: server.URL, TokenURL: server.URL + "/oauth/token", ClientID: "id", ClientSecret: "secret"}, []string{"clients/packaging/recipe.read"}, []string{"clients/packaging/recipe.write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodGet, http.MethodPost} {
+		if _, _, err := transport.Do(context.Background(), method, []string{"projects", "project"}, nil, ""); err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+	}
+	// One token per scope set, each fetched on first use and then cached.
+	if strings.Join(requested, ",") != read+","+readWrite {
+		t.Fatalf("requested scopes = %q", requested)
+	}
+}
+
+// TestReadWriteTransportReadsWithReadOnlyClient would fail if a read fetched
+// the read and write token: the token endpoint refuses a scope the client was
+// not granted (invalid_scope), as Cognito does, so the read would fail.
+func TestReadWriteTransportReadsWithReadOnlyClient(t *testing.T) {
+	var requested []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			if err := r.ParseForm(); err != nil {
+				t.Error(err)
+				return
+			}
+			requested = append(requested, r.Form.Get("scope"))
+			if r.Form.Get("scope") != componentReadScope {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":"invalid_scope"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"access_token":"read","expires_in":3600}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+	transport, err := NewTransport(Config{APIURL: server.URL, TokenURL: server.URL + "/oauth/token", ClientID: "id", ClientSecret: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := transport.Do(context.Background(), http.MethodGet, []string{"projects", "project", "components", "c"}, nil, ""); err != nil {
+		t.Fatalf("read with a read-only client: %v", err)
+	}
+	if _, _, err := transport.Do(context.Background(), http.MethodPut, []string{"projects", "project", "components", "c"}, nil, ""); err == nil {
+		t.Fatal("write with a read-only client succeeded")
+	}
+	if strings.Join(requested, ",") != componentReadScope+","+oauthScope {
+		t.Fatalf("requested scopes = %q", requested)
 	}
 }
 
@@ -76,7 +162,7 @@ func TestTransportEscapesEachPathSegmentIndependently(t *testing.T) {
 		escapedPath = request.URL.EscapedPath()
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: request}, nil
 	})}
-	transport.tokens = staticTokenSource{}
+	transport.tokens, transport.readTokens = staticTokenSource{}, staticTokenSource{}
 
 	_, _, err = transportDo(context.Background(), transport, http.MethodGet, []string{"projects", "project/../one", "components", "component/../two"}, nil, "")
 	if err != nil {
