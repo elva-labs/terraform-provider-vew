@@ -69,3 +69,27 @@ resource "vew_component" "test" {
 }
 `, description)
 }
+
+// TestComponentResourcePlansAndImportsWithReadOnlyClient would fail if reads
+// requested component.write: the fake token endpoint refuses that scope while
+// the client is read-only, as Cognito does for a client granted only reads.
+func TestComponentResourcePlansAndImportsWithReadOnlyClient(t *testing.T) {
+	fake := testhelpers.NewVEWServer(t)
+	config := fake.ProviderConfig() + componentResourceConfig("created by provider test")
+	testresource.Test(t, testresource.TestCase{
+		IsUnitTest: true, ProtoV6ProviderFactories: testProtoV6ProviderFactories(),
+		Steps: []testresource.TestStep{
+			{Config: config},
+			{PreConfig: func() { fake.SetReadOnlyClient(true) }, Config: config, PlanOnly: true},
+			{ResourceName: "vew_component.test", ImportState: true, ImportStateId: "project-example/cmp-123", ImportStateVerify: true},
+			// Writable again, so the test's destroy can archive the component.
+			{PreConfig: func() { fake.SetReadOnlyClient(false) }, Config: config, PlanOnly: true, Check: func(*terraform.State) error {
+				snapshot := fake.Snapshot()
+				if snapshot.CreateCalls != 1 || snapshot.UpdateCalls != 0 || snapshot.ArchiveCalls != 0 {
+					return fmt.Errorf("create/update/archive calls = %d/%d/%d, want 1/0/0", snapshot.CreateCalls, snapshot.UpdateCalls, snapshot.ArchiveCalls)
+				}
+				return nil
+			}},
+		},
+	})
+}

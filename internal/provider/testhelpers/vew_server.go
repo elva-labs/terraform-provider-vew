@@ -19,6 +19,8 @@ const (
 	testClientID     = "terraform-test-client"
 	testClientSecret = "terraform-test-secret"
 	testAccessToken  = "terraform-test-access-token"
+	// testReadAccessToken is issued for component.read alone.
+	testReadAccessToken = "terraform-test-read-access-token"
 )
 
 type VEWServer struct {
@@ -42,6 +44,8 @@ type VEWServer struct {
 	versionRequests    []VersionRequest
 	versionRetryAfter  string
 	versionActionReads map[string][]VersionResponse
+	readOnlyClient     bool
+	tokenScopes        []string
 }
 
 // VersionResponse scripts one version GET. The last response is repeated.
@@ -189,8 +193,12 @@ func (f *VEWServer) handle(w http.ResponseWriter, request *http.Request) {
 		f.handleToken(w, request)
 		return
 	}
-	if request.Header.Get("Authorization") != "Bearer "+testAccessToken {
+	if request.Header.Get("Authorization") != "Bearer "+testAccessToken && request.Header.Get("Authorization") != "Bearer "+testReadAccessToken {
 		f.writeProblem(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !authorized(request) {
+		f.writeProblem(w, http.StatusForbidden, "insufficient scope")
 		return
 	}
 	if strings.Contains(request.URL.Path, "/versions") {
@@ -230,11 +238,55 @@ func (f *VEWServer) handleToken(w http.ResponseWriter, request *http.Request) {
 		f.writeProblem(w, http.StatusUnauthorized, "invalid client credentials")
 		return
 	}
-	if err := request.ParseForm(); err != nil || request.Form.Get("grant_type") != "client_credentials" || request.Form.Get("scope") != "clients/packaging/component.read clients/packaging/component.write" {
+	if err := request.ParseForm(); err != nil || request.Form.Get("grant_type") != "client_credentials" {
 		f.writeProblem(w, http.StatusBadRequest, "invalid token request")
 		return
 	}
-	f.writeJSON(w, http.StatusOK, map[string]any{"access_token": testAccessToken, "expires_in": 3600})
+	f.mu.Lock()
+	readOnly := f.readOnlyClient
+	f.tokenScopes = append(f.tokenScopes, request.Form.Get("scope"))
+	f.mu.Unlock()
+	// Like Cognito, the token endpoint refuses the whole request when it asks
+	// for a scope the client was not granted.
+	switch request.Form.Get("scope") {
+	case "clients/packaging/component.read":
+		f.writeJSON(w, http.StatusOK, map[string]any{"access_token": testReadAccessToken, "expires_in": 3600})
+	case "clients/packaging/component.read clients/packaging/component.write":
+		if readOnly {
+			f.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_scope"})
+			return
+		}
+		f.writeJSON(w, http.StatusOK, map[string]any{"access_token": testAccessToken, "expires_in": 3600})
+	default:
+		f.writeProblem(w, http.StatusBadRequest, "invalid token request")
+	}
+}
+
+// SetReadOnlyClient makes the token endpoint refuse the component write scope,
+// as it does for a client granted only component.read.
+func (f *VEWServer) SetReadOnlyClient(readOnly bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readOnlyClient = readOnly
+}
+
+// TokenScopes returns the scope of every token request, in order.
+func (f *VEWServer) TokenScopes() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.tokenScopes...)
+}
+
+// authorized checks a request's token like VEW's S2S API: reads need
+// component.read, which both tokens carry; writes need component.write.
+func authorized(request *http.Request) bool {
+	switch request.Header.Get("Authorization") {
+	case "Bearer " + testAccessToken:
+		return true
+	case "Bearer " + testReadAccessToken:
+		return request.Method == http.MethodGet
+	}
+	return false
 }
 
 func (f *VEWServer) handleCreate(w http.ResponseWriter, request *http.Request) {

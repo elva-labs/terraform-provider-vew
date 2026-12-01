@@ -30,30 +30,84 @@ type Config struct {
 
 // Transport performs authenticated VEW HTTP requests.
 type Transport struct {
-	baseURL     *url.URL
-	httpClient  *http.Client
-	tokens      TokenSource
+	baseURL    *url.URL
+	httpClient *http.Client
+	// tokens authorizes every request, unless readTokens is set: then tokens
+	// authorizes only the requests that may change VEW.
+	tokens TokenSource
+	// readTokens, when set, authorizes GET and HEAD requests with a token that
+	// carries only the read scopes, so a client granted read scopes alone can
+	// plan, refresh, and import.
+	readTokens  TokenSource
 	maxAttempts int
 	sleep       func(context.Context, time.Duration) error
 }
 
-// NewTransport constructs an authenticated transport from validated HTTP(S) endpoints.
+// NewTransport constructs an authenticated transport for the component API from
+// validated HTTP(S) endpoints. Reads request component.read; writes request
+// component.read and component.write.
 func NewTransport(config Config) (*Transport, error) {
-	return newTransport(config, oauthScope)
+	return NewReadWriteTransport(config, []string{componentReadScope}, []string{componentWriteScope})
 }
 
 // NewTransportWithScopes constructs a transport whose token source requests the
-// supplied scopes instead of the default component scopes.
+// supplied scopes for every request instead of the default component scopes.
 func NewTransportWithScopes(config Config, scopes ...string) (*Transport, error) {
+	scope, err := joinScopes(scopes)
+	if err != nil {
+		return nil, err
+	}
+	return newTransport(config, scope)
+}
+
+// NewReadWriteTransport constructs a transport that chooses its token's scopes
+// per request. GET and HEAD request only readScopes. Every other method
+// requests readScopes and writeScopes together, the set a combined read and
+// write transport has always requested, so clients granted both keep working.
+// Each token is fetched on first use, so a client granted only readScopes can
+// read without ever asking for the write scopes.
+func NewReadWriteTransport(config Config, readScopes, writeScopes []string) (*Transport, error) {
+	readScope, err := joinScopes(readScopes)
+	if err != nil {
+		return nil, err
+	}
+	if len(writeScopes) == 0 {
+		return nil, errors.New("VEW OAuth write scopes must not be empty")
+	}
+	writeScope, err := joinScopes(append(append([]string{}, readScopes...), writeScopes...))
+	if err != nil {
+		return nil, err
+	}
+	transport, err := newTransport(config, writeScope)
+	if err != nil {
+		return nil, err
+	}
+	transport.readTokens, err = newOAuthTokenSource(config.TokenURL, config.ClientID, config.ClientSecret, readScope, transport.httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return transport, nil
+}
+
+func joinScopes(scopes []string) (string, error) {
 	if len(scopes) == 0 {
-		return nil, errors.New("VEW OAuth scopes must not be empty")
+		return "", errors.New("VEW OAuth scopes must not be empty")
 	}
 	for _, scope := range scopes {
 		if strings.TrimSpace(scope) == "" || strings.ContainsAny(scope, " \t\r\n") {
-			return nil, errors.New("VEW OAuth scope must be a nonempty token")
+			return "", errors.New("VEW OAuth scope must be a nonempty token")
 		}
 	}
-	return newTransport(config, strings.Join(scopes, " "))
+	return strings.Join(scopes, " "), nil
+}
+
+// tokenSource returns the token source that authorizes a request with method:
+// the read-only one for GET and HEAD when the transport has one.
+func (t *Transport) tokenSource(method string) TokenSource {
+	if t.readTokens != nil && (method == http.MethodGet || method == http.MethodHead) {
+		return t.readTokens
+	}
+	return t.tokens
 }
 
 func newTransport(config Config, scope string) (*Transport, error) {
@@ -116,10 +170,11 @@ func sameOriginRedirect(request *http.Request, via []*http.Request) error {
 // It returns response headers so domain clients can inspect protocol metadata.
 func (t *Transport) Do(ctx context.Context, method string, pathSegments []string, body []byte, idempotencyKey string) ([]byte, http.Header, error) {
 	endpoint := t.url(pathSegments)
+	tokens := t.tokenSource(method)
 	forceRefresh, refreshed, transientAttempt := false, false, 0
 	var lastErr error
 	for {
-		token, err := t.tokens.Token(ctx, forceRefresh)
+		token, err := tokens.Token(ctx, forceRefresh)
 		if err != nil {
 			return nil, nil, errors.New("VEW API authentication failed")
 		}

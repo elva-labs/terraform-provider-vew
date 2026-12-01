@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	oauthScope        = "clients/packaging/component.read clients/packaging/component.write"
-	responseBodyLimit = 1 << 20
-	expirySkew        = 30 * time.Second
+	componentReadScope  = "clients/packaging/component.read"
+	componentWriteScope = "clients/packaging/component.write"
+	oauthScope          = componentReadScope + " " + componentWriteScope
+	responseBodyLimit   = 1 << 20
+	expirySkew          = 30 * time.Second
 )
 
 // TokenSource obtains an OAuth access token. forceRefresh bypasses any cached token.

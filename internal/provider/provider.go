@@ -102,7 +102,10 @@ func (p *vewProvider) Configure(ctx context.Context, request provider.ConfigureR
 		response.Diagnostics.AddError("Unable to configure VEW component read client", "The VEW component read client could not be configured.")
 		return
 	}
-	recipeTransport, err := vew.NewTransportWithScopes(config, "clients/packaging/recipe.read", "clients/packaging/recipe.write")
+	// The component, recipe, and pipeline transports used by resources request
+	// only the read scope for reads (refresh, plan, import) and the read and
+	// write scopes for writes, so a client granted only read scopes can plan.
+	recipeTransport, err := vew.NewReadWriteTransport(config, []string{"clients/packaging/recipe.read"}, []string{"clients/packaging/recipe.write"})
 	if err != nil {
 		response.Diagnostics.AddError("Unable to configure VEW recipe client", "The VEW recipe client could not be configured.")
 		return
@@ -122,7 +125,7 @@ func (p *vewProvider) Configure(ctx context.Context, request provider.ConfigureR
 		response.Diagnostics.AddError("Unable to configure VEW recipe version release client", "The VEW recipe version release client could not be configured.")
 		return
 	}
-	pipelineTransport, err := vew.NewTransportWithScopes(config, "clients/packaging/pipeline.read", "clients/packaging/pipeline.write")
+	pipelineTransport, err := vew.NewReadWriteTransport(config, []string{"clients/packaging/pipeline.read"}, []string{"clients/packaging/pipeline.write"})
 	if err != nil {
 		response.Diagnostics.AddError("Unable to configure VEW pipeline client", "The VEW pipeline client could not be configured.")
 		return
